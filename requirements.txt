@@ -1,0 +1,4 @@
+ultralytics>=8.1
+opencv-python
+PyQt5
+numpy

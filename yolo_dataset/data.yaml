@@ -1,0 +1,10 @@
+path: .
+train: images/train
+val: images/val
+test: images/test
+
+nc: 3
+names:
+  0: Gear13
+  1: Gear14
+  2: NGGear

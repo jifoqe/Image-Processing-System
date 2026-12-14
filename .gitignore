@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+datasets/
+*.jpg
+*.png
+*.zip
+runs/
+results/
