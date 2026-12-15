@@ -5,6 +5,8 @@ aoi_app.py — 工業零件智慧檢測系統（單一檔案版：偵測＋規�
 功能：F01–F06 偵測/計數/視覺化，F07–F10、F13–F14 規則判定，
       F15 批次、F16 攝影機、F17 介面、F18 條件設定、F19 警示、F20 CSV 輸出、F21 統計
 """
+# Windows：torch 必須比 PyQt5 先載入，否則載入權重時會出現 WinError 1114（c10.dll）
+import torch  # noqa: F401
 import os
 import sys
 
@@ -153,26 +155,43 @@ class Inspector:
         return counts, verdict, reasons, types
 
     # ---------- 視覺化（F06） ----------
+    # 文字一律用深色字＋淺色底塊，黑色背景的照片也看得清楚
+    TEXT_DARK = (20, 20, 20)        # 深灰黑色字（BGR）
+    LABEL_BG = (220, 245, 255)      # 淺米黃底塊
+
+    @staticmethod
+    def _label(img, text, org, scale, thick, fg, bg):
+        """在 org（文字左下角）畫一個實心底塊再寫字，回傳底塊高度"""
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), base = cv2.getTextSize(text, font, scale, thick)
+        x, y = org
+        pad = max(3, thick * 2)
+        y = max(y, th + 2 * pad)  # 不要超出影像上緣
+        cv2.rectangle(img, (x, y - th - pad), (x + tw + 2 * pad, y + base + pad), bg, -1)
+        cv2.putText(img, text, (x + pad, y), font, scale, fg, thick, cv2.LINE_AA)
+        return th + base + 2 * pad
+
     def draw(self, img_bgr, dets, counts, verdict):
         out = img_bgr.copy()
         h, w = out.shape[:2]
         s = max(1.0, w / 1280)  # 依解析度放大字與線
-        palette = [(0, 200, 0), (255, 128, 0), (0, 0, 255), (200, 0, 200), (0, 200, 200)]
+        # 框線用較深的顏色（BGR）：深綠、深藍、深紫、深青、深橘
+        palette = [(0, 130, 0), (160, 70, 0), (130, 0, 130), (110, 110, 0), (0, 90, 170)]
         for d in dets:
-            color = (0, 0, 255) if d.cls_name in self.rules.defect_classes else palette[d.cls_id % len(palette)]
-            cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, int(2 * s))
-            cv2.putText(out, f"{d.cls_name} {d.conf:.2f}", (d.x1, max(0, d.y1 - int(8 * s))),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7 * s, color, int(2 * s))
+            color = (0, 0, 200) if d.cls_name in self.rules.defect_classes else palette[d.cls_id % len(palette)]
+            cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, int(3 * s))
+            self._label(out, f"{d.cls_name} {d.conf:.2f}", (d.x1, d.y1 - int(6 * s)),
+                        0.7 * s, int(2 * s), color, self.LABEL_BG)
         if self.rules.enable_roi and self.rules.roi:
             rx1, ry1, rx2, ry2 = self.rules.roi
             cv2.rectangle(out, (int(rx1 * w), int(ry1 * h)), (int(rx2 * w), int(ry2 * h)),
-                          (255, 255, 0), int(2 * s))
-        y = int(40 * s)
-        vcolor = (0, 180, 0) if verdict == "OK" else (0, 0, 255)
-        cv2.putText(out, f"{verdict}  Total: {len(dets)}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1.2 * s, vcolor, int(3 * s))
+                          (0, 140, 200), int(2 * s))
+        x, y = int(10 * s), int(45 * s)
+        vcolor = (0, 120, 0) if verdict == "OK" else (0, 0, 200)
+        y += self._label(out, f"{verdict}  Total: {len(dets)}", (x, y), 1.2 * s, int(3 * s), vcolor, self.LABEL_BG)
         for name, n in counts.items():
-            y += int(35 * s)
-            cv2.putText(out, f"{name}: {n}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, (255, 255, 255), int(2 * s))
+            y += self._label(out, f"{name}: {n}", (x, y + int(4 * s)), 0.9 * s, int(2 * s),
+                             self.TEXT_DARK, self.LABEL_BG)
         return out
 
     # ---------- 一張影像完整流程 ----------

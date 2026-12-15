@@ -1,0 +1,13 @@
+train: train/images
+val: valid/images
+test: test/images
+
+nc: 3
+names: ['13', '14', 'no']
+
+roboflow:
+  workspace: s-workspace-83gzg
+  project: max_good
+  version: 2
+  license: Platform Dataset License 1.0
+  url: https://universe.roboflow.com/s-workspace-83gzg/max_good/dataset/2
