@@ -4,6 +4,9 @@ aoi_app.py — 工業零件智慧檢測系統（單一檔案版：偵測＋規�
 執行：python aoi_app.py
 功能：F01–F06 偵測/計數/視覺化，F07–F10、F13–F14 規則判定，
       F15 批次、F16 攝影機、F17 介面、F18 條件設定、F19 警示、F20 CSV 輸出、F21 統計
+兩段式檢測（F13）：第 1 段 best.pt 找出每顆齒輪並分 13/14，
+      第 2 段把每顆齒輪裁下來給瑕疵分類模型（train_defect.py 訓練）先判有沒有瑕疵，
+      有瑕疵就判 no（NG），沒有才採用第 1 段的 13 或 14。沒載入分類模型時照舊只用 best.pt。
 """
 # Windows：torch 必須比 PyQt5 先載入，否則載入權重時會出現 WinError 1114（c10.dll）
 import torch  # noqa: F401
@@ -52,6 +55,29 @@ class Rules:
             return cls(**json.load(f))
 
 
+# ---- 這個函式和 crop_dataset.py 裡的 crop_gear() 必須一模一樣，訓練和檢測時裁法才會一致 ----
+CROP_SIZE = 224
+CROP_MARGIN = 0.15
+
+
+def crop_gear(img, x1, y1, x2, y2, margin=0.15, shift=(0.0, 0.0), size=CROP_SIZE):
+    """裁出框（每邊多留 margin 比例），再縮成 size x size 正方形。
+    資料集影像是拉伸成 512x512 的，齒輪是扁的；縮成正方形剛好把它拉回接近圓形。
+    超出影像的部分補灰色。"""
+    h, w = img.shape[:2]
+    bw, bh = x2 - x1, y2 - y1
+    cx = (x1 + x2) / 2 + shift[0] * bw
+    cy = (y1 + y2) / 2 + shift[1] * bh
+    hw, hh = bw * (0.5 + margin), bh * (0.5 + margin)
+    sx1, sy1 = int(round(cx - hw)), int(round(cy - hh))
+    sx2, sy2 = max(int(round(cx + hw)), sx1 + 2), max(int(round(cy + hh)), sy1 + 2)
+    pad = max(0, -sx1, -sy1, sx2 - w, sy2 - h)
+    if pad:
+        img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+        sx1, sy1, sx2, sy2 = sx1 + pad, sy1 + pad, sx2 + pad, sy2 + pad
+    return cv2.resize(img[sy1:sy2, sx1:sx2], (size, size), interpolation=cv2.INTER_LINEAR)
+
+
 @dataclass
 class Detection:
     cls_id: int
@@ -61,6 +87,9 @@ class Detection:
     y1: int
     x2: int
     y2: int
+    is_defect: bool = False            # 第 2 段判為瑕疵
+    defect_prob: float | None = None   # 第 2 段的瑕疵機率；沒載入分類模型時是 None
+    det_name: str = ""                 # 第 1 段（best.pt）原本判的類別
 
     @property
     def center(self):
@@ -79,12 +108,21 @@ class Result:
 
 
 class Inspector:
+    STRETCH_SIZE = 512   # 和 Roboflow 匯出時的 Resize 設定一樣；沒有拉伸就設 None
+    IMGSZ = 1024         # 和 train.py 的 --imgsz 一樣
+    AGNOSTIC_NMS = True  # 同一顆齒輪只留一個框（不會同時出現 14 和 no 兩個框）
+
     def __init__(self):
         self.model = None
         self.names = {}
         self.conf = 0.5
         self.iou = 0.5
         self.rules = Rules()
+        # 第 2 段：瑕疵分類模型
+        self.cls_model = None
+        self.cls_defect_idx = None
+        self.defect_thr = 0.5      # 瑕疵機率 ≥ 這個值就判瑕疵
+        self.use_cls = True        # 介面可以暫時關掉第 2 段做比較
 
     # ---------- 模型 ----------
     def load_model(self, weights_path):
@@ -93,17 +131,78 @@ class Inspector:
         self.names = dict(self.model.names)
         return self.names
 
+    def load_classifier(self, weights_path):
+        """載入 train_defect.py 訓練出的 good/defect 分類權重"""
+        from ultralytics import YOLO
+        m = YOLO(weights_path)
+        names = dict(m.names)
+        if getattr(m, "task", "classify") != "classify" or "defect" not in names.values():
+            raise ValueError(f"這不是瑕疵分類權重（類別：{list(names.values())}），"
+                             "請選 runs/defect_cls/train/weights/best.pt")
+        self.cls_model = m
+        self.cls_defect_idx = [k for k, v in names.items() if v == "defect"][0]
+        return names
+
+    def unload_classifier(self):
+        self.cls_model = None
+        self.cls_defect_idx = None
+
+    @property
+    def defect_name(self):
+        """第 2 段判為瑕疵時要顯示的類別名稱：用 best.pt 裡的瑕疵類別（例如 no）"""
+        for n in self.rules.defect_classes:
+            if n in self.names.values():
+                return n
+        for n in self.names.values():
+            low = n.lower()
+            if low in ("no", "bad") or "ng" in low or "defect" in low:
+                return n
+        return "NG"
+
+    def classify_defects(self, img, boxes):
+        """第 2 段：boxes 是 img 上的 (x1, y1, x2, y2)，回傳每顆的瑕疵機率"""
+        if not boxes:
+            return []
+        crops = [crop_gear(img, *b, margin=CROP_MARGIN) for b in boxes]
+        rs = self.cls_model.predict(crops, verbose=False)
+        return [float(r.probs.data[self.cls_defect_idx]) for r in rs]
+
     # ---------- 偵測（F01–F03） ----------
     def detect(self, img_bgr):
         if self.model is None:
             raise RuntimeError("尚未載入模型權重")
-        r = self.model.predict(img_bgr, conf=self.conf, iou=self.iou, verbose=False)[0]
-        dets = []
+        # 訓練資料是 Roboflow「Resize to 512x512 (Stretch)」壓成正方形的，
+        # 原圖 3840x2160 直接丟進去齒輪形狀會和訓練時不同，所以先做同樣的拉伸，
+        # 偵測完再把框座標換算回原圖。重新匯出不拉伸的資料集訓練後，把 STRETCH_SIZE 改成 None。
+        h, w = img_bgr.shape[:2]
+        src = img_bgr
+        sx = sy = 1.0
+        if self.STRETCH_SIZE:
+            src = cv2.resize(img_bgr, (self.STRETCH_SIZE, self.STRETCH_SIZE), interpolation=cv2.INTER_AREA)
+            sx, sy = w / self.STRETCH_SIZE, h / self.STRETCH_SIZE
+        r = self.model.predict(src, conf=self.conf, iou=self.iou, imgsz=self.IMGSZ,
+                               agnostic_nms=self.AGNOSTIC_NMS, verbose=False)[0]
+        dets, boxes = [], []
         for box in r.boxes:
             cid = int(box.cls[0])
-            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-            dets.append(Detection(cid, self.names.get(cid, str(cid)),
-                                  float(box.conf[0]), x1, y1, x2, y2))
+            bx1, by1, bx2, by2 = box.xyxy[0].tolist()
+            boxes.append((bx1, by1, bx2, by2))   # 在 src（拉伸後）上的座標，第 2 段裁圖用
+            x1, y1, x2, y2 = int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)
+            name = self.names.get(cid, str(cid))
+            dets.append(Detection(cid, name, float(box.conf[0]), x1, y1, x2, y2, det_name=name))
+
+        # 第 2 段：先判瑕疵，再決定 13/14。裁圖用拉伸後的 src，和訓練資料（512x512 拉伸）一致
+        if self.cls_model is not None and self.use_cls and dets:
+            dname = self.defect_name
+            did = next((k for k, v in self.names.items() if v == dname), -1)
+            for d, p in zip(dets, self.classify_defects(src, boxes)):
+                d.defect_prob = p
+                if p >= self.defect_thr:
+                    d.is_defect = True
+                    d.cls_name, d.cls_id = dname, did
+                elif d.cls_name in self.rules.defect_classes:
+                    # 第 1 段說是瑕疵、第 2 段說正常：齒數無從得知，保守起見仍算瑕疵
+                    d.is_defect = True
         return dets
 
     # ---------- 規則判定（F07–F10, F13, F14） ----------
@@ -128,7 +227,7 @@ class Inspector:
         if rules.enable_wrong and rules.allowed_classes:
             wrong = sorted({d.cls_name for d in dets
                             if d.cls_name not in rules.allowed_classes
-                            and d.cls_name not in rules.defect_classes})
+                            and d.cls_name not in rules.defect_classes and not d.is_defect})
             for w in wrong:
                 reasons.append(f"錯件：出現不允許的類別 {w}")
                 types.append("F09錯件")
@@ -144,9 +243,12 @@ class Inspector:
                     types.append("F10位置")
 
         if rules.enable_defect:
-            n_def = sum(1 for d in dets if d.cls_name in rules.defect_classes)
+            n_def = sum(1 for d in dets if d.is_defect or d.cls_name in rules.defect_classes)
             if n_def:
-                reasons.append(f"外觀瑕疵：偵測到 {n_def} 個瑕疵零件")
+                via = [f"{d.det_name or d.cls_name}→瑕疵 {d.defect_prob:.2f}" for d in dets
+                       if d.is_defect and d.defect_prob is not None]
+                reasons.append(f"外觀瑕疵：偵測到 {n_def} 個瑕疵零件" +
+                               (f"（第 2 段：{'、'.join(via)}）" if via else ""))
                 types.append("F13瑕疵")
 
         # TODO F11 方向異常：可在此加入方向判定（例：分類別訓練或 OpenCV 找方向特徵）
@@ -178,10 +280,14 @@ class Inspector:
         # 框線用較深的顏色（BGR）：深綠、深藍、深紫、深青、深橘
         palette = [(0, 130, 0), (160, 70, 0), (130, 0, 130), (110, 110, 0), (0, 90, 170)]
         for d in dets:
-            color = (0, 0, 200) if d.cls_name in self.rules.defect_classes else palette[d.cls_id % len(palette)]
+            bad = d.is_defect or d.cls_name in self.rules.defect_classes
+            color = (0, 0, 200) if bad else palette[d.cls_id % len(palette)]
             cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, int(3 * s))
-            self._label(out, f"{d.cls_name} {d.conf:.2f}", (d.x1, d.y1 - int(6 * s)),
-                        0.7 * s, int(2 * s), color, self.LABEL_BG)
+            if d.is_defect and d.defect_prob is not None and d.defect_prob >= self.defect_thr:
+                text = f"{d.cls_name} D{d.defect_prob:.2f} (was {d.det_name})"
+            else:
+                text = f"{d.cls_name} {d.conf:.2f}"
+            self._label(out, text, (d.x1, d.y1 - int(6 * s)), 0.7 * s, int(2 * s), color, self.LABEL_BG)
         if self.rules.enable_roi and self.rules.roi:
             rx1, ry1, rx2, ry2 = self.rules.roi
             cv2.rectangle(out, (int(rx1 * w), int(ry1 * h)), (int(rx2 * w), int(ry2 * h)),
@@ -342,6 +448,25 @@ class MainWindow(QMainWindow):
         f.addRow(self._hbox(QLabel("IoU 門檻"), self.sld_iou, self.lbl_iou))
         lay.addWidget(g)
 
+        # 1b. 兩段式瑕疵判定（F13）：先判瑕疵，再判 13/14
+        g = QGroupBox("1b. 瑕疵分類（第 2 段，選用）")
+        f = QFormLayout(g)
+        self.btn_cls = QPushButton("載入瑕疵分類權重 (.pt)")
+        self.btn_cls.clicked.connect(self.load_classifier)
+        self.btn_cls_off = QPushButton("卸載")
+        self.btn_cls_off.clicked.connect(self.unload_classifier)
+        self.lbl_cls = QLabel("未載入（只用第 1 段判定）")
+        self.lbl_cls.setWordWrap(True)
+        self.chk_cls = QCheckBox("啟用：先判瑕疵，再判 13/14")
+        self.chk_cls.setChecked(True)
+        self.chk_cls.toggled.connect(lambda on: setattr(self.inspector, "use_cls", on))
+        self.sld_dthr, self.lbl_dthr = self._slider(50, self._on_defect_thr)
+        f.addRow(self._hbox(self.btn_cls, self.btn_cls_off))
+        f.addRow("分類模型：", self.lbl_cls)
+        f.addRow(self.chk_cls)
+        f.addRow(self._hbox(QLabel("瑕疵門檻"), self.sld_dthr, self.lbl_dthr))
+        lay.addWidget(g)
+
         # 2. 檢測來源（F15, F16）
         g = QGroupBox("2. 檢測來源")
         v = QVBoxLayout(g)
@@ -419,7 +544,7 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(w)
         self.lbl_counts = QLabel("總數：0")
         self.lbl_counts.setWordWrap(True)
-        self.tbl_det = self._table(["類別", "信心", "x1", "y1", "x2", "y2"])
+        self.tbl_det = self._table(["類別", "信心", "瑕疵機率", "原判", "x1", "y1", "x2", "y2"])
         v.addWidget(self.lbl_counts)
         v.addWidget(self.tbl_det)
         tabs.addTab(w, "偵測明細")
@@ -506,6 +631,9 @@ class MainWindow(QMainWindow):
     def _on_iou(self, v):
         self.inspector.iou = v
 
+    def _on_defect_thr(self, v):
+        self.inspector.defect_thr = v
+
     def _set_verdict_style(self, verdict):
         color = {"OK": "#1a9e3a", "NG": "#d22"}.get(verdict, "#666")
         self.lbl_verdict.setText(verdict or "—")
@@ -532,6 +660,23 @@ class MainWindow(QMainWindow):
         self._fill_rule_table(names)
         self.statusBar().showMessage("模型已載入")
 
+    def load_classifier(self):
+        path, _ = QFileDialog.getOpenFileName(self, "選擇瑕疵分類權重", "", "分類權重 (*.pt *.onnx)")
+        if not path:
+            return
+        try:
+            names = self.inspector.load_classifier(path)
+        except Exception as e:
+            QMessageBox.critical(self, "載入失敗", str(e))
+            return
+        self.lbl_cls.setText(f"{os.path.basename(path)}\n類別：{', '.join(names.values())}")
+        self.statusBar().showMessage("瑕疵分類模型已載入：每顆齒輪會先判瑕疵，再判 13/14")
+
+    def unload_classifier(self):
+        self.inspector.unload_classifier()
+        self.lbl_cls.setText("未載入（只用第 1 段判定）")
+        self.statusBar().showMessage("已卸載瑕疵分類模型")
+
     def _fill_rule_table(self, names):
         self.tbl_rule.setRowCount(0)
         self.tbl_rule.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -547,7 +692,8 @@ class MainWindow(QMainWindow):
             ca, cd = QCheckBox(), QCheckBox()
             ca.setChecked(True)
             # 名稱含 NG/defect 的類別預設勾為瑕疵類別
-            if "ng" in name.lower() or "defect" in name.lower():
+            low = name.lower()
+            if low in ("no", "bad") or "ng" in low or "defect" in low:
                 cd.setChecked(True)
                 ca.setChecked(False)
             self.tbl_rule.setCellWidget(r, 2, ca)
@@ -696,8 +842,13 @@ class MainWindow(QMainWindow):
         for d in res.detections:
             r = self.tbl_det.rowCount()
             self.tbl_det.insertRow(r)
-            for c, val in enumerate([d.cls_name, f"{d.conf:.2f}", d.x1, d.y1, d.x2, d.y2]):
-                self.tbl_det.setItem(r, c, QTableWidgetItem(str(val)))
+            dp = "—" if d.defect_prob is None else f"{d.defect_prob:.2f}"
+            for c, val in enumerate([d.cls_name, f"{d.conf:.2f}", dp, d.det_name or d.cls_name,
+                                     d.x1, d.y1, d.x2, d.y2]):
+                item = QTableWidgetItem(str(val))
+                if d.is_defect:
+                    item.setForeground(Qt.red)
+                self.tbl_det.setItem(r, c, item)
 
     def show_record(self, row, _col):
         if 0 <= row < len(self.results):

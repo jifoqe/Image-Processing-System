@@ -79,6 +79,9 @@ class Result:
 
 
 class Inspector:
+    STRETCH_SIZE = 512   # 和 Roboflow 匯出時的 Resize 設定一樣；沒有拉伸就設 None
+    IMGSZ = 1024         # 和 train.py 的 --imgsz 一樣
+
     def __init__(self):
         self.model = None
         self.names = {}
@@ -97,11 +100,21 @@ class Inspector:
     def detect(self, img_bgr):
         if self.model is None:
             raise RuntimeError("尚未載入模型權重")
-        r = self.model.predict(img_bgr, conf=self.conf, iou=self.iou, verbose=False)[0]
+        # 訓練資料是 Roboflow「Resize to 512x512 (Stretch)」壓成正方形的，
+        # 原圖 3840x2160 直接丟進去齒輪形狀會和訓練時不同，所以先做同樣的拉伸，
+        # 偵測完再把框座標換算回原圖。重新匯出不拉伸的資料集訓練後，把 STRETCH_SIZE 改成 None。
+        h, w = img_bgr.shape[:2]
+        src = img_bgr
+        sx = sy = 1.0
+        if self.STRETCH_SIZE:
+            src = cv2.resize(img_bgr, (self.STRETCH_SIZE, self.STRETCH_SIZE), interpolation=cv2.INTER_AREA)
+            sx, sy = w / self.STRETCH_SIZE, h / self.STRETCH_SIZE
+        r = self.model.predict(src, conf=self.conf, iou=self.iou, imgsz=self.IMGSZ, verbose=False)[0]
         dets = []
         for box in r.boxes:
             cid = int(box.cls[0])
-            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            bx1, by1, bx2, by2 = box.xyxy[0].tolist()
+            x1, y1, x2, y2 = int(bx1 * sx), int(by1 * sy), int(bx2 * sx), int(by2 * sy)
             dets.append(Detection(cid, self.names.get(cid, str(cid)),
                                   float(box.conf[0]), x1, y1, x2, y2))
         return dets
@@ -155,26 +168,43 @@ class Inspector:
         return counts, verdict, reasons, types
 
     # ---------- 視覺化（F06） ----------
+    # 文字一律用深色字＋淺色底塊，黑色背景的照片也看得清楚
+    TEXT_DARK = (20, 20, 20)        # 深灰黑色字（BGR）
+    LABEL_BG = (220, 245, 255)      # 淺米黃底塊
+
+    @staticmethod
+    def _label(img, text, org, scale, thick, fg, bg):
+        """在 org（文字左下角）畫一個實心底塊再寫字，回傳底塊高度"""
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), base = cv2.getTextSize(text, font, scale, thick)
+        x, y = org
+        pad = max(3, thick * 2)
+        y = max(y, th + 2 * pad)  # 不要超出影像上緣
+        cv2.rectangle(img, (x, y - th - pad), (x + tw + 2 * pad, y + base + pad), bg, -1)
+        cv2.putText(img, text, (x + pad, y), font, scale, fg, thick, cv2.LINE_AA)
+        return th + base + 2 * pad
+
     def draw(self, img_bgr, dets, counts, verdict):
         out = img_bgr.copy()
         h, w = out.shape[:2]
         s = max(1.0, w / 1280)  # 依解析度放大字與線
-        palette = [(0, 200, 0), (255, 128, 0), (0, 0, 255), (200, 0, 200), (0, 200, 200)]
+        # 框線用較深的顏色（BGR）：深綠、深藍、深紫、深青、深橘
+        palette = [(0, 130, 0), (160, 70, 0), (130, 0, 130), (110, 110, 0), (0, 90, 170)]
         for d in dets:
-            color = (0, 0, 255) if d.cls_name in self.rules.defect_classes else palette[d.cls_id % len(palette)]
-            cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, int(2 * s))
-            cv2.putText(out, f"{d.cls_name} {d.conf:.2f}", (d.x1, max(0, d.y1 - int(8 * s))),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7 * s, color, int(2 * s))
+            color = (0, 0, 200) if d.cls_name in self.rules.defect_classes else palette[d.cls_id % len(palette)]
+            cv2.rectangle(out, (d.x1, d.y1), (d.x2, d.y2), color, int(3 * s))
+            self._label(out, f"{d.cls_name} {d.conf:.2f}", (d.x1, d.y1 - int(6 * s)),
+                        0.7 * s, int(2 * s), color, self.LABEL_BG)
         if self.rules.enable_roi and self.rules.roi:
             rx1, ry1, rx2, ry2 = self.rules.roi
             cv2.rectangle(out, (int(rx1 * w), int(ry1 * h)), (int(rx2 * w), int(ry2 * h)),
-                          (255, 255, 0), int(2 * s))
-        y = int(40 * s)
-        vcolor = (0, 180, 0) if verdict == "OK" else (0, 0, 255)
-        cv2.putText(out, f"{verdict}  Total: {len(dets)}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 1.2 * s, vcolor, int(3 * s))
+                          (0, 140, 200), int(2 * s))
+        x, y = int(10 * s), int(45 * s)
+        vcolor = (0, 120, 0) if verdict == "OK" else (0, 0, 200)
+        y += self._label(out, f"{verdict}  Total: {len(dets)}", (x, y), 1.2 * s, int(3 * s), vcolor, self.LABEL_BG)
         for name, n in counts.items():
-            y += int(35 * s)
-            cv2.putText(out, f"{name}: {n}", (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * s, (255, 255, 255), int(2 * s))
+            y += self._label(out, f"{name}: {n}", (x, y + int(4 * s)), 0.9 * s, int(2 * s),
+                             self.TEXT_DARK, self.LABEL_BG)
         return out
 
     # ---------- 一張影像完整流程 ----------

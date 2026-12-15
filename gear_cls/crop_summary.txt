@@ -1,0 +1,5 @@
+來源：C:\good\yuntech\tt\大學專題蒐集\影像處理系統\max_good-1\data.yaml
+margin：0.15
+train  影像  660 張  good  974  defect  71（另補 513 張，共 584）
+val    影像  131 張  good  204  defect  11
+test   影像   87 張  good  127  defect  12
